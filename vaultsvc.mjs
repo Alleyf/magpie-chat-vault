@@ -27,7 +27,7 @@ import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
   readIndex, layout, ingestConversations, removeConversations,
-  exportConversations, getConversation, searchVault,
+  exportConversations, conversationWindow, searchVault,
 } from "./lib.mjs";
 import { listSources, scanSource, loadCandidate, keyToId } from "./sources.mjs";
 
@@ -141,44 +141,22 @@ async function action(name, payload) {
   }
 
   if (name === "conversation") {
-    const r = getConversation(String(payload.id || ""), { format: "json" });
-    if (!r.found) return { ok: true, found: false, error: r.error };
-
     // A long conversation is read from its end: what a drawer is opened for is the
     // newest turn. So the window is measured in items and anchored at the tail;
     // `end` walks backwards as the reader asks for earlier turns.
-    const all = [];
-    for (const t of r.turns || []) {
-      for (const it of t.items || []) all.push({ turn: t.index ?? 0, time: t.time || null, it });
-    }
-    const total = all.length;
-    const limit = clampInt(payload.limit, 1, MAX_ITEMS, DEFAULT_ITEMS);
-    const end = clampInt(payload.end, 0, total, total);
-    const start = Math.max(0, end - limit);
-
-    const turns = [];
-    let cur = null;
-    for (let i = start; i < end; i += 1) {
-      const { turn, time, it } = all[i];
-      if (!cur || cur.index !== turn) {
-        cur = { index: turn, time: time || null, items: [] };
-        turns.push(cur);
-      }
-      const text = String(it.text || "");
-      const isTool = it.kind === "tool_call" || it.kind === "tool_result" || it.role === "tool";
-      const cap = isTool ? MAX_TOOL_CHARS : MAX_ITEM_CHARS;
-      cur.items.push({
-        role: it.role || "assistant",
-        kind: it.kind || "message",
-        time: it.time || null,
-        truncated: !!it.truncated,
-        text: text.length > cap ? `${text.slice(0, cap)}\n…（本条过长，已截断）` : text,
-      });
-    }
+    const r = conversationWindow(String(payload.id || ""), {
+      limit: clampInt(payload.limit, 1, MAX_ITEMS, DEFAULT_ITEMS),
+      // `end` defaults to the end of the conversation; clampInt with 0 would mean
+      // "before the first item", so an absent end is resolved after the total is known.
+      end: payload.end == null || payload.end === "" ? Number.MAX_SAFE_INTEGER : clampInt(payload.end, 0, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+      itemChars: MAX_ITEM_CHARS,
+      toolChars: MAX_TOOL_CHARS,
+    });
+    if (!r.found) return { ok: true, found: false, error: r.error };
     return {
-      ok: true, found: true, meta: r.meta, turns,
-      window: { start, end, total },
-      hasEarlier: start > 0,
+      ok: true, found: true, meta: r.meta, turns: r.turns,
+      window: r.window,
+      hasEarlier: r.hasEarlier,
     };
   }
 
@@ -200,18 +178,22 @@ async function action(name, payload) {
     // to export the whole vault — a stray click would otherwise write everything.
     const ids = Array.isArray(payload.ids) ? payload.ids.map(String).filter(Boolean) : null;
     if (ids && !ids.length) return { ok: false, error: "没有指定要导出的会话" };
-    const r = exportConversations({ ids: ids || undefined, format: payload.format || "markdown", name: payload.name });
+    const r = exportConversations({
+      ids: ids || undefined,
+      format: payload.format || "markdown",
+      name: payload.name,
+      split: payload.split === true,
+    });
     // Opening the file manager is the last step a person would do by hand after
     // "export", so the page asks for it. Only the page asks (payload.reveal) —
     // agents calling export must not pop windows on someone's desktop.
-    const revealed = payload.reveal ? revealInFileManager(r.path) : false;
-    // lib writes one archive per call (md / json / jsonl) and reports it as `path`;
-    // the page speaks in files so it can say how many landed and where.
+    const revealed = payload.reveal && r.path ? revealInFileManager(r.path) : false;
     return {
       ok: true,
-      files: r.path ? [r.path] : [],
+      files: r.files || (r.path ? [r.path] : []),
       count: r.conversations || 0,
       format: r.format,
+      split: !!r.split,
       path: r.path || null,
       revealed,
     };

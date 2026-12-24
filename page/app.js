@@ -8,6 +8,9 @@
   "use strict";
 
   const token = document.body.dataset.token || "";
+  // Exports open the folder in the file manager — useful in real use, but a headless
+  // check run would pop Explorer windows on the user's desktop, so ?preview=1 opts out.
+  const REVEAL = !new URLSearchParams(location.search).has("preview");
   const SOURCE_LABEL = { magpie: "magpie 会话", doubao: "豆包工作", claude: "Claude Code", codex: "Codex" };
   // Fixed order on purpose: the four origins keep the same place every render,
   // so "which list is the Doubao one" never has to be re-read.
@@ -18,6 +21,9 @@
   const ui = {
     query: "", project: "", sort: "recent", group: "source", mode: "meta",
     scan: null, scanSource: null, drawerId: null,
+    picked: new Set(),        // conversation ids ticked for a bulk export
+    exportFormat: "markdown",
+    shown: [],                // ids the current list is displaying
   };
   let hits = null;         // last full-text result set (mode === "text")
   let searchSeq = 0;       // guards out-of-order search replies
@@ -190,6 +196,7 @@
         "</div>" +
       "</section>" +
 
+      '<p id="export-note" class="hint export-note" hidden></p>' +
       '<div id="list"></div>';
 
     paintList();
@@ -209,6 +216,7 @@
     if (ui.mode === "text") {
       if (!ui.query.trim()) {
         hits = null;
+        ui.shown = [];
         host.innerHTML = '<div class="empty"><p class="empty-title">在正文里搜</p>' +
           '<p class="empty-body">输入关键词后会读会话全文；多个词用空格分开（AND）。</p></div>';
         return;
@@ -219,15 +227,18 @@
 
     const rows = filtered();
     if (!rows.length) {
+      ui.shown = [];
       host.innerHTML = '<div class="empty"><p class="empty-title">' + (total ? "没有匹配的会话" : "对话仓还是空的") + "</p>" +
         '<p class="empty-body">' + (total ? "换个关键词，或清掉项目筛选。" : "点上面任一来源扫描，勾选会话后导入。") + "</p></div>";
       return;
     }
+    ui.shown = rows.map((c) => String(c.id));
+    const bar = listBar();
     if (ui.group === "none") {
-      host.innerHTML = '<ol class="rows">' + rows.map(rowHtml).join("") + "</ol>";
+      host.innerHTML = bar + '<ol class="rows">' + rows.map(rowHtml).join("") + "</ol>";
       return;
     }
-    host.innerHTML = groupRows(rows).map((g) =>
+    host.innerHTML = bar + groupRows(rows).map((g) =>
       '<section class="group">' +
         '<div class="group-head">' +
           '<h3 class="group-name">' + esc(g.label) + "</h3>" +
@@ -236,6 +247,44 @@
         "</div>" +
         '<ol class="rows">' + g.rows.map(rowHtml).join("") + "</ol>" +
       "</section>").join("");
+  }
+
+  // Tick selection: rows carry their own box, and the bar above the list is what
+  // turns a selection into one file ("合并导出") or one file per conversation
+  // ("分别导出"). It live in the same repaint as the list, so searching first and
+  // then exporting exactly the hits is a two-step thing.
+  function livePick() {
+    const known = new Set((state.vault.conversations || []).map((c) => String(c.id)));
+    for (const id of [...ui.picked]) if (!known.has(id)) ui.picked.delete(id);
+    return [...ui.picked];
+  }
+
+  function listBar() {
+    const n = livePick().length;
+    const fmts = [["markdown", "Markdown"], ["json", "JSON"], ["jsonl", "JSONL"]];
+    return '<div class="list-bar">' +
+      '<button class="ghost tiny" data-pick-all="1">全选这 ' + num(ui.shown.length) + " 个</button>" +
+      (n ? '<button class="ghost tiny" data-pick-none="1">清空</button>' : "") +
+      '<span class="pick-sum">' + (n ? "已选 " + num(n) + " 个" : "勾选左侧方框可批量导出") + "</span>" +
+      '<span class="bar-gap"></span>' +
+      '<select class="pick-format" aria-label="导出格式">' +
+        fmts.map(([v, l]) => '<option value="' + v + '"' + (ui.exportFormat === v ? " selected" : "") + ">" + l + "</option>").join("") +
+      "</select>" +
+      '<button class="primary tiny" data-export-picked="merge"' + (n ? "" : " disabled") + ">合并导出</button>" +
+      '<button class="ghost tiny" data-export-picked="split"' + (n ? "" : " disabled") + ">分别导出</button>" +
+      "</div>";
+  }
+
+  function refreshBar() {
+    const bar = $(".list-bar");
+    if (bar) bar.outerHTML = listBar();
+  }
+
+  function showExportNote(html) {
+    const el = $("#export-note");
+    if (!el) return;
+    el.innerHTML = html;
+    el.hidden = false;
   }
 
   // Full-text results: the server reads the transcripts and returns the matched
@@ -250,8 +299,9 @@
       if (seq !== searchSeq || ui.mode !== "text") return;   // a newer query superseded this one
       if (!r.ok) throw new Error(r.error || "检索失败");
       hits = r.results || [];
+      ui.shown = hits.map((h) => String(h.id));
       host.innerHTML = hits.length
-        ? '<p class="search-sum">' + num(hits.length) + " 个会话命中「" + esc(q) + "」（按命中次数排）</p>" +
+        ? listBar() + '<p class="search-sum">' + num(hits.length) + " 个会话命中「" + esc(q) + "」（按命中次数排）</p>" +
           '<ol class="rows">' + hits.map(hitHtml).join("") + "</ol>"
         : '<div class="empty"><p class="empty-title">正文里没有「' + esc(q) + "」</p>" +
           '<p class="empty-body">换个词，或把检索切回「标题」只筛索引。</p></div>';
@@ -262,8 +312,15 @@
     }
   }
 
+  function pickHtml(id) {
+    const on = ui.picked.has(String(id));
+    return '<label class="pick" data-pick="' + esc(id) + '">' +
+      '<input type="checkbox"' + (on ? " checked" : "") + ' aria-label="选择这个会话" /></label>';
+  }
+
   function hitHtml(h, i) {
-    return '<li class="row hit" data-open="' + esc(h.id) + '" tabindex="0">' +
+    return '<li class="row hit' + (ui.picked.has(String(h.id)) ? " picked" : "") + '" data-open="' + esc(h.id) + '" tabindex="0">' +
+      pickHtml(h.id) +
       '<span class="row-no">' + String(i + 1).padStart(2, "0") + "</span>" +
       '<div class="row-main">' +
         '<h3 class="row-title">' + esc(h.title || "(未命名会话)") + "</h3>" +
@@ -297,7 +354,8 @@
       c.projectName || NO_PROJECT, stamp(c.updatedAt),
       c.turnCount ? num(c.turnCount) + " 轮" : "", c.itemCount ? num(c.itemCount) + " 条" : "",
       c.charCount ? num(c.charCount) + " 字" : "",
-    ]);    return '<li class="row" data-open="' + esc(c.id) + '" tabindex="0">' +
+    ]);    return '<li class="row' + (ui.picked.has(String(c.id)) ? " picked" : "") + '" data-open="' + esc(c.id) + '" tabindex="0">' +
+      pickHtml(c.id) +
       '<span class="row-no">' + String(i + 1).padStart(2, "0") + "</span>" +
       '<div class="row-main">' +
         '<h3 class="row-title">' + esc(c.title || "(未命名会话)") + "</h3>" +
@@ -460,6 +518,61 @@
       return;
     }
 
+    // The tick box lives inside the row, so it must be checked before "open this
+    // row" or every click on a box would also open the drawer. The label's own
+    // default action still toggles the input; the change event updates the state.
+    if (ev.target.closest(".pick")) return;
+
+    const pickAll = ev.target.closest("[data-pick-all]");
+    if (pickAll) {
+      for (const id of ui.shown) ui.picked.add(String(id));
+      paintList();
+      return;
+    }
+    if (ev.target.closest("[data-pick-none]")) {
+      ui.picked.clear();
+      paintList();
+      return;
+    }
+
+    const bulk = ev.target.closest("[data-export-picked]");
+    if (bulk) {
+      const ids = livePick();
+      if (!ids.length) { toast("先勾选要导出的会话", true); return; }
+      const split = bulk.dataset.exportPicked === "split";
+      const fmtSel = $(".pick-format");
+      if (fmtSel && fmtSel.value) ui.exportFormat = fmtSel.value;
+      const label = bulk.textContent;
+      busy(true);
+      bulk.disabled = true;
+      bulk.textContent = "导出中…";
+      try {
+        const r = await api("export", {
+          ids, format: ui.exportFormat, split,
+          name: ids.length > 1 ? "chat-vault" : undefined, reveal: REVEAL,
+        });
+        if (!r.ok) throw new Error(r.error || "导出失败");
+        const files = r.files || [];
+        const first = files[0] || "";
+        const nm = first.split(/[\\/]/).pop();
+        toast(split
+          ? "已导出 " + num(files.length) + " 个文件到 exports/"
+          : "已合并导出 " + num(r.count || ids.length) + " 个会话" + (nm ? "到 " + nm : ""));
+        showExportNote("已写入 <code>" + esc(first) + "</code>" +
+          (files.length > 1 ? " 等 " + num(files.length) + " 个文件" : "") +
+          (r.revealed ? "（已打开所在文件夹）" : ""));
+        ui.picked.clear();
+        paintList();
+      } catch (e) {
+        toast(String(e.message || e), true);
+      } finally {
+        busy(false);
+        bulk.disabled = false;
+        bulk.textContent = label;
+      }
+      return;
+    }
+
     const row = ev.target.closest("[data-open]");
     if (row) { openDrawer(row.dataset.open); return; }
 
@@ -471,19 +584,19 @@
     if (exp) {
       busy(true);
       try {
-        const r = await api("export", { ids: [exp.dataset.export], format: exp.dataset.format || "markdown", reveal: true });
+        const r = await api("export", { ids: [exp.dataset.export], format: exp.dataset.format || "markdown", reveal: REVEAL });
         if (!r.ok) throw new Error(r.error || "导出失败");
         // The archive lands in the vault's exports/ folder; show its name and the
         // folder in place so the path can be copied straight into Explorer.
         const file = (r.files || [])[0] || "";
         const name = file.split(/[\\/]/).pop();
         toast(name ? "已导出 " + name + "（在库目录 exports/）" : "已导出 " + num(r.count || 0) + " 个会话");
-        const note = $(".export-note");
+        const note = $(".drawer-note");
         if (note) note.remove();
         const box = $(".drawer-actions");
         if (box && file) {
           const p = document.createElement("p");
-          p.className = "hint export-note";
+          p.className = "hint drawer-note";
           p.innerHTML = "已写入 <code>" + esc(file) + "</code>" + (r.revealed ? "（已打开所在文件夹）" : "");
           box.insertAdjacentElement("afterend", p);
         }
@@ -497,6 +610,7 @@
       try {
         const r = await api("remove", { ids: [del.dataset.remove] });
         if (!r.ok) throw new Error(r.error || "移除失败");
+        ui.picked.delete(String(del.dataset.remove));
         closeDrawer();
         render();
         toast("已从仓里移除（原始来源未动）");
@@ -515,6 +629,19 @@
   });
 
   document.addEventListener("change", (ev) => {
+    const box = ev.target.closest && ev.target.closest(".pick");
+    if (box && ev.target.matches("input[type=checkbox]")) {
+      const id = String(box.dataset.pick);
+      if (ev.target.checked) ui.picked.add(id); else ui.picked.delete(id);
+      const li = box.closest(".row");
+      if (li) li.classList.toggle("picked", ev.target.checked);
+      refreshBar();
+      return;
+    }
+    if (ev.target.classList && ev.target.classList.contains("pick-format")) {
+      ui.exportFormat = ev.target.value;
+      return;
+    }
     if (ev.target.id === "project") { ui.project = ev.target.value; paintList(); }
   });
 

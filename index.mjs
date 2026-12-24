@@ -242,12 +242,13 @@ export const ChatVaultTools = async () => ({
 
     export: tool({
       description:
-        "把对话仓里的会话导出成文件（Chat vault export），写到 <vault>/exports/ 下并返回绝对路径。可按 ids 指定，或按 query（全文检索命中）指定，都不给则导出全部。",
+        "把对话仓里的会话导出成文件（Chat vault export），写到 <vault>/exports/ 下并返回绝对路径。可按 ids 指定，或按 query（全文检索命中）指定，都不给则导出全部。默认合并成一个文件（markdown 带目录）；split=true 则每个会话一个文件。",
       args: {
         ids: tool.schema.array(tool.schema.string()).optional().describe("要导出的会话 id 列表"),
         query: tool.schema.string().optional().describe("按全文检索命中导出"),
         format: tool.schema.enum(["markdown", "json", "jsonl"]).optional().describe("默认 markdown"),
         name: tool.schema.string().optional().describe("文件名前缀，默认 chat-vault"),
+        split: tool.schema.boolean().optional().describe("true 则每个会话单独一个文件，默认合并成一个"),
       },
       async execute(args) {
         return JSON.stringify(exportConversations(args), null, 2);

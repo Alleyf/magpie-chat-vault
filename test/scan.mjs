@@ -324,8 +324,67 @@ if (svc) {
   })).json();
   ok(emptySearch.ok && emptySearch.results.length === 0, "空查询返回空结果而不是全库");
 
+  const doExport = (body) => fetch(`${svc.url}api/action?t=${svc.token}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "export", ...body }),
+  }).then((r) => r.json());
+
+  const two = ["doubao:38460000000000001", "claude:aaaa-1111"];
+
+  // 合并导出: several conversations into one document, with a table of contents.
+  // This is the difference between "a folder of files" and "one thing you can
+  // hand to someone".
+  const mergedExp = await doExport({ ids: two, format: "markdown" });
+  ok(mergedExp.ok && mergedExp.files.length === 1, "合并导出只写一个文件", JSON.stringify(mergedExp.files));
+  const mergedMd = readFileSync(mergedExp.files[0], "utf8");
+  ok(mergedMd.startsWith("# 对话仓导出 · 2 个会话"), "合并文件带总标题和会话数", mergedMd.slice(0, 30));
+  ok(mergedMd.includes("## 目录"), "合并文件带目录");
+  ok(/## 01\. /.test(mergedMd) && /## 02\. /.test(mergedMd), "每个会话是一个编号小节");
+  ok(mergedMd.includes("飞书"), "合并文件里是正文，不是标题清单");
+
+  // 分别导出: one file per conversation, and two exports in one second must not
+  // land on the same name.
+  const splitExp = await doExport({ ids: two, format: "markdown", split: true });
+  ok(splitExp.ok && splitExp.files.length === 2 && splitExp.split === true, "分别导出写 N 个文件", JSON.stringify(splitExp.files));
+  ok(splitExp.files.every((p) => existsSync(p)), "分别导出的文件都在磁盘上");
+  ok(new Set(splitExp.files).size === 2, "同一秒内的两次导出不互相覆盖");
+
+  const jsonExp = await doExport({ ids: two, format: "json" });
+  const jsonDoc = JSON.parse(readFileSync(jsonExp.files[0], "utf8"));
+  ok(jsonDoc.conversations.length === 2, "JSON 合并导出含两个会话");
+
+  const jsonlExp = await doExport({ ids: two, format: "jsonl" });
+  const jsonlLines = readFileSync(jsonlExp.files[0], "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  ok(jsonlLines[0].type === "manifest" && jsonlLines[0].conversations === 2, "JSONL 清单写明会话数");
+
   await svc.close();
 }
+
+console.log("window + caches");
+const { conversationWindow, loadConversation } = await import("../lib.mjs");
+const one = readIndex().conversations.find((c) => c.id === "doubao:38460000000000001");
+const win = conversationWindow("doubao:38460000000000001", { limit: 2, itemChars: 4000, toolChars: 800 });
+ok(win.found && win.window.total === one.itemCount, "窗口报告的总条数与索引一致", `${win.window && win.window.total} vs ${one.itemCount}`);
+ok(win.window.end === one.itemCount && win.window.start === one.itemCount - 2, "默认窗口贴在末尾", JSON.stringify(win.window));
+ok(win.turns.reduce((n, t) => n + t.items.length, 0) === 2, "只物化窗口内的条目");
+const winHead = conversationWindow("doubao:38460000000000001", { limit: 1, end: 0, itemChars: 4000, toolChars: 800 });
+ok(winHead.window.start === 0 && winHead.window.end === 0 && winHead.hasEarlier === false, "end=0 得到空窗口而不是整段");
+
+// Bodies are written compact (they are the only big files here) and the index stays
+// pretty (it is small and worth reading by eye).
+const bodyFile = join(cfg, "chat-vault", "conversations", "doubao_38460000000000001.json");
+const bodyRaw = readFileSync(bodyFile, "utf8");
+ok(!/\n\s{2,}"/.test(bodyRaw), "会话正文按紧凑 JSON 落盘（省一半字节）");
+ok(/\n {2}"schemaVersion"/.test(readFileSync(join(cfg, "chat-vault", "index.json"), "utf8")), "索引仍是可读的缩进 JSON");
+
+// The read cache is keyed by file stamp, so a rewrite must be visible immediately.
+const beforeTurns = loadConversation("doubao:38460000000000001").turns.length;
+const reloaded = loadCandidate("doubao:38460000000000001");
+reloaded.turns.push({ index: reloaded.turns.length, status: null, time: null, items: [{ role: "user", kind: "message", time: null, text: "补记一轮", truncated: false }] });
+ingestConversations([reloaded], { mode: "merge" });
+const afterTurns = loadConversation("doubao:38460000000000001").turns.length;
+ok(afterTurns === beforeTurns + 1, "写回后缓存立刻失效（读到新内容）", `${beforeTurns} → ${afterTurns}`);
 
 rmSync(root, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -1,6 +1,6 @@
 {
   "name": "magpie-chat-vault",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "对话仓：扫描本机已有的 AI 会话库（magpie 默认 agent / 豆包工作 / Claude Code / Codex）并导入本地仓，按项目/时间检索、读全文、再导出 Markdown，也让 magpie 里的 agent 直接查你的历史对话。Chat vault for magpie: scan the agent and 豆包 session stores already on this machine, import them, then search, read and re-export — and let any agent query your own history.",
   "type": "module",
   "main": "./index.mjs",
@@ -34,7 +34,9 @@
   "license": "MIT",
   "author": "chat-vault contributors",
   "homepage": "https://github.com/Alleyf/magpie-chat-vault#readme",
-  "bugs": { "url": "https://github.com/Alleyf/magpie-chat-vault/issues" },
+  "bugs": {
+    "url": "https://github.com/Alleyf/magpie-chat-vault/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Alleyf/magpie-chat-vault"
@@ -66,5 +68,3 @@
     }
   }
 }
-
-

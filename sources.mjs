@@ -85,13 +85,31 @@ function buildConversation({ id, title, projectName, createdAt, updatedAt, sourc
   };
 }
 
+// Walk JSONL by newline offsets instead of split + trim: a 14 MB trajectory is
+// 11,000 lines, and one slice plus one JSON.parse per line is all it takes. A torn
+// last line is normal (the writer is still appending) and is skipped.
+function eachJsonl(text, fn) {
+  let at = 0;
+  const len = text.length;
+  let seen = 0;
+  while (at < len) {
+    let nl = text.indexOf("\n", at);
+    if (nl < 0) nl = len;
+    let line = text.slice(at, nl);
+    at = nl + 1;
+    if (line.charCodeAt(line.length - 1) === 13) line = line.slice(0, -1);
+    if (line.length < 2) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    seen += 1;
+    if (fn(rec, seen) === false) break;
+  }
+  return seen;
+}
+
 function jsonl(text) {
   const out = [];
-  for (const line of text.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    try { out.push(JSON.parse(s)); } catch { /* a torn last line is normal */ }
-  }
+  eachJsonl(text, (rec) => { out.push(rec); });
   return out;
 }
 
@@ -312,18 +330,26 @@ function titleFromAssignment(text) {
   return last ? clip(last.bare || last.raw, 60) : "";
 }
 
-// Exact-ish item count without loading the file: count newlines in chunks.
-function countLines(path, cap = 50000) {
+// "约 11,000 条" does not need a full read: count newlines in a fixed prefix and
+// scale by the file size. Reading every trajectory end to end just to print an
+// estimate used to be the whole cost of a 豆包 scan (26 sessions, up to 14 MB each).
+function estimateLines(path, size, sample = 262144, cap = 500000) {
   try {
-    const fd = openSync(path, "r");
-    const buf = Buffer.alloc(65536);
-    let total = 0;
-    let n = 0;
-    while ((n = readSync(fd, buf, 0, buf.length, null)) > 0 && total < cap) {
-      for (let i = 0; i < n; i += 1) if (buf[i] === 10) total += 1;
+    if (!size) return 0;
+    if (size <= sample) {
+      const text = readFileSync(path, "utf8");
+      let n = 0;
+      for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) n += 1;
+      return Math.min(n, cap);
     }
+    const fd = openSync(path, "r");
+    const buf = Buffer.alloc(sample);
+    const got = readSync(fd, buf, 0, sample, 0);
     closeSync(fd);
-    return Math.min(total, cap);
+    if (!got) return 0;
+    let n = 0;
+    for (let i = 0; i < got; i += 1) if (buf[i] === 10) n += 1;
+    return Math.min(cap, Math.round((n / got) * size));
   } catch { return 0; }
 }
 
@@ -344,15 +370,16 @@ function doubaoCandidates(root, limit) {
   for (const e of readdirSync(root, { withFileTypes: true })) {
     if (!e.isDirectory()) continue;
     const dir = join(root, e.name);
-    const traj = walk(join(dir, "agents"), (n) => n === "trajectory.jsonl");
+    const traj = walk(join(dir, "agents"), (n) => n === "trajectory.jsonl")
+      .map((f) => { try { return { f, st: statSync(f) }; } catch { return null; } })
+      .filter(Boolean);
     const assignment = assignmentPath(dir);
-    const times = traj.map((f) => { try { return statSync(f); } catch { return null; } }).filter(Boolean);
-    const size = times.reduce((n, st) => n + st.size, 0);
-    const updated = times.reduce((t, st) => (st.mtime > t ? st.mtime : t), new Date(0));
-    const lines = traj.slice(0, 4).reduce((n, f) => n + countLines(f), 0);
+    const size = traj.reduce((n, x) => n + x.st.size, 0);
+    const updated = traj.reduce((t, x) => (x.st.mtime > t ? x.st.mtime : t), new Date(0));
+    const lines = traj.slice(0, 4).reduce((n, x) => n + estimateLines(x.f, x.st.size), 0);
     let title = "";
     if (assignment) title = titleFromAssignment(readTail(assignment));
-    if (!title) title = firstUserText(traj[0]);
+    if (!title) title = firstUserText(traj[0] && traj[0].f);
     out.push({
       key: `doubao:${e.name}`,
       title: title || `豆包会话 ${e.name}`,
@@ -376,7 +403,7 @@ function doubaoConversation(root, id) {
     .sort((a, b) => a.mtime - b.mtime);
   const messages = [];
   for (const { f } of trajs) {
-    for (const rec of jsonl(readFileSync(f, "utf8"))) {
+    eachJsonl(readFileSync(f, "utf8"), (rec) => {
       const role = String(rec.role || "").toLowerCase();
       const time = iso(rec.time || rec.timestamp || rec.created_at);
       const text = textOf(rec.content);
@@ -397,7 +424,7 @@ function doubaoConversation(root, id) {
           text: clip(`${fn.name || "tool"} ${fn.arguments ? JSON.stringify(fn.arguments) : ""}`, 4000),
         });
       }
-    }
+    });
   }
   const assignment = assignmentPath(dir);
   let title = "";
@@ -464,7 +491,7 @@ function claudeCandidates(root, limit) {
     let st = null;
     try { st = statSync(f); } catch { /* ignore */ }
     if (!st) return null;
-    const recs = jsonl(readHead(f, 262144));
+    const recs = jsonl(readHead(f, 131072));
     let cwd = "";
     let first = "";
     for (const r of recs) {
@@ -485,7 +512,7 @@ function claudeCandidates(root, limit) {
       projectName: project,
       updatedAt: iso(st.mtime.toISOString()),
       sizeBytes: st.size,
-      approxItems: countLines(f, 20000),
+      approxItems: estimateLines(f, st.size, 131072, 300000),
       note: clip(first, 120),
       raw: f,
     };

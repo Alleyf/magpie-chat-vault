@@ -65,6 +65,78 @@ function atomicWrite(p, data) {
   renameSync(tmp, p);
 }
 
+/* ---------------- read caches ----------------
+ * One process serves the page and the agent tools, and both re-read the same
+ * files constantly: every keystroke in "正文" mode reads every conversation, and
+ * every drawer open re-reads one that can be 13 MB. Parsing that JSON again is
+ * the entire cost, so parsed values are kept keyed by (path, size, mtime) — a
+ * `stat` is ~10 µs against ~100 ms of parse, and a file rewritten by ingest
+ * changes its mtime, so nothing stale is ever served.
+ *
+ * Bodies are held in a small LRU (a handful of conversations, byte-bounded)
+ * because a vault can grow past what is polite to keep in memory.
+ */
+const jsonCache = new Map();       // path -> { stamp, value }
+const bodyCache = new Map();       // path -> { stamp, value }, Map order == LRU
+const textCache = new WeakMap();   // conversation -> { text, lower }
+const BODY_CACHE_MAX = 8;
+const BODY_CACHE_BYTES = 160 * 1024 * 1024;
+let bodyCacheBytes = 0;
+
+function stampOf(p) {
+  try { const st = statSync(p); return `${st.size}:${st.mtimeMs}`; } catch { return null; }
+}
+
+function readJsonCached(p) {
+  const stamp = stampOf(p);
+  if (stamp == null) return null;
+  const hit = jsonCache.get(p);
+  if (hit && hit.stamp === stamp) return hit.value;
+  let value = null;
+  try { value = JSON.parse(readFileSync(p, "utf8")); } catch { value = null; }
+  jsonCache.set(p, { stamp, value });
+  return value;
+}
+
+function readBodyCached(p) {
+  const stamp = stampOf(p);
+  if (stamp == null) return null;
+  const hit = bodyCache.get(p);
+  if (hit && hit.stamp === stamp) {
+    bodyCache.delete(p);          // re-insert: Map order is the LRU order
+    bodyCache.set(p, hit);
+    return hit.value;
+  }
+  let value = null;
+  let size = 0;
+  try {
+    const raw = readFileSync(p, "utf8");
+    size = raw.length;
+    value = JSON.parse(raw);
+  } catch { value = null; }
+  if (!value) return null;
+  if (hit) bodyCacheBytes -= hit.size;
+  bodyCache.set(p, { stamp, value, size });
+  bodyCacheBytes += size;
+  while (bodyCache.size > BODY_CACHE_MAX || (bodyCacheBytes > BODY_CACHE_BYTES && bodyCache.size > 1)) {
+    const [oldPath, old] = bodyCache.entries().next().value;
+    bodyCache.delete(oldPath);
+    bodyCacheBytes -= old.size;
+  }
+  return value;
+}
+
+function invalidateBody(p, value, size = 0) {
+  const prev = bodyCache.get(p);
+  if (prev) bodyCacheBytes -= prev.size;
+  if (value) {
+    bodyCache.set(p, { stamp: stampOf(p), value, size });
+    bodyCacheBytes += size;
+  } else {
+    bodyCache.delete(p);
+  }
+}
+
 export function safeId(id) {
   const s = String(id == null ? "" : id).trim();
   const cleaned = s.replace(/[^0-9A-Za-z._-]/g, "_");
@@ -79,10 +151,12 @@ function emptyIndex() {
 
 export function readIndex(env = process.env) {
   const l = layout(env);
-  const idx = readJson(l.indexPath);
+  const idx = readJsonCached(l.indexPath);
   if (!idx || !Array.isArray(idx.conversations)) return emptyIndex();
   idx.schemaVersion = idx.schemaVersion || VAULT_SCHEMA;
-  return idx;
+  // Hand out a copy: callers sort and splice the list, and the cached object is
+  // shared with every other reader in this process.
+  return { ...idx, conversations: idx.conversations.slice() };
 }
 
 export function writeIndex(index, env = process.env) {
@@ -91,6 +165,9 @@ export function writeIndex(index, env = process.env) {
   index.updatedAt = new Date().toISOString();
   index.conversations.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
   atomicWrite(l.indexPath, JSON.stringify(index, null, 2) + "\n");
+  // The index was just written from this exact object — seed the cache with it so
+  // the read that always follows (stateOf, list) does not parse it back.
+  jsonCache.set(l.indexPath, { stamp: stampOf(l.indexPath), value: index });
   return index;
 }
 
@@ -143,43 +220,53 @@ export function normalizeConversation(raw) {
   };
 }
 
+// Body text of a conversation, cached per object: full-text search asks for it on
+// every query, and rebuilding a 13 MB join each time was most of a search.
 function convText(conv) {
+  const hit = textCache.get(conv);
+  if (hit) return hit.text;
   const parts = [];
   for (const t of conv.turns) for (const it of t.items) if (it.text) parts.push(it.text);
-  return parts.join("\n");
+  const text = parts.join("\n");
+  textCache.set(conv, { text, lower: text.toLowerCase() });
+  return text;
+}
+
+function convLower(conv) {
+  convText(conv);
+  return textCache.get(conv).lower;
+}
+
+// Stats, size and the two-line preview in a single pass: an import walks a body
+// once, not three times.
+function inspectConversation(conv) {
+  let itemCount = 0;
+  let charCount = 0;
+  let turnCount = 0;
+  let user = "";
+  let assistant = "";
+  for (const t of conv.turns || []) {
+    turnCount += 1;
+    for (const it of t.items || []) {
+      itemCount += 1;
+      const text = it.text;
+      if (!text) continue;
+      charCount += text.length;
+      if (!user && it.role === "user") user = text;
+      else if (!assistant && it.role === "assistant") assistant = text;
+    }
+  }
+  const preview = (user || assistant || "").replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS);
+  return { turnCount, itemCount, charCount, preview };
 }
 
 function convStats(conv) {
-  let itemCount = 0;
-  let charCount = 0;
-  for (const t of conv.turns) {
-    for (const it of t.items) {
-      itemCount += 1;
-      charCount += it.text ? it.text.length : 0;
-    }
-  }
-  return { turnCount: conv.turns.length, itemCount, charCount };
-}
-
-function previewOf(conv) {
-  // First substantive user message, then first assistant message — the two
-  // lines a human actually recognises a conversation by.
-  let user = "";
-  let assistant = "";
-  for (const t of conv.turns) {
-    for (const it of t.items) {
-      if (!it.text) continue;
-      if (!user && it.role === "user") user = it.text;
-      else if (!assistant && it.role === "assistant") assistant = it.text;
-    }
-    if (user && assistant) break;
-  }
-  const text = (user || assistant || convText(conv)).replace(/\s+/g, " ").trim();
-  return text.slice(0, PREVIEW_CHARS);
+  const s = inspectConversation(conv);
+  return { turnCount: s.turnCount, itemCount: s.itemCount, charCount: s.charCount };
 }
 
 function indexEntry(conv, file) {
-  const s = convStats(conv);
+  const s = inspectConversation(conv);
   return {
     id: conv.meta.id || basename(file, ".json"),
     title: conv.meta.title,
@@ -190,7 +277,7 @@ function indexEntry(conv, file) {
     turnCount: s.turnCount,
     itemCount: s.itemCount,
     charCount: s.charCount,
-    preview: previewOf(conv),
+    preview: s.preview,
     file: basename(file),
     importedAt: new Date().toISOString(),
   };
@@ -313,7 +400,7 @@ export function ingestConversations(conversations, opts = {}, env = process.env)
     const exists = existsSync(file);
     if (exists && opts.mode === "skip") { stats.skipped += 1; continue; }
     if (exists && opts.mode === "merge") {
-      const old = readJson(file);
+      const old = readBodyCached(file);
       if (old) {
         const merged = new Map();
         for (const t of (old.turns || []).map(normalizeTurn)) merged.set(t.index, t);
@@ -321,7 +408,13 @@ export function ingestConversations(conversations, opts = {}, env = process.env)
         conv.turns = [...merged.values()].sort((a, b) => a.index - b.index);
       }
     }
-    atomicWrite(file, JSON.stringify(conv, null, 2) + "\n");
+    // Bodies are written compact: this is the one file that gets big (a single
+    // conversation can be 13 MB), and indentation only doubled the bytes to read
+    // and to parse, both of which happen on every drawer open and every search.
+    // The index stays pretty — it is small and worth reading by eye.
+    const payload = JSON.stringify(conv) + "\n";
+    atomicWrite(file, payload);
+    invalidateBody(file, conv, payload.length);
     const entry = indexEntry(conv, file);
     byId.set(String(entry.id), entry);
     stats.conversations.push({ id: entry.id, title: entry.title, itemCount: entry.itemCount });
@@ -375,16 +468,32 @@ export function importPath(path, opts = {}, env = process.env) {
 export function loadConversation(id, env = process.env) {
   const l = layout(env);
   const direct = join(l.convDir, `${safeId(id)}.json`);
-  if (existsSync(direct)) return readJson(direct);
+  if (existsSync(direct)) return readBodyCached(direct);
   const idx = readIndex(env);
   const entry = idx.conversations.find((c) => String(c.id) === String(id) ||
     (c.title && c.title === String(id)));
-  if (entry) return readJson(join(l.convDir, entry.file));
+  if (entry) return readBodyCached(join(l.convDir, entry.file));
   return null;
 }
 
 function splitTerms(q) {
   return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+// Counting hits by hand instead of `split(term).length - 1`: split builds an array
+// of every piece just to be discarded, and on a 13 MB body that array is the cost.
+// Capped so a very common term cannot walk the text once more per occurrence.
+function countOccurrences(lower, term, cap = 999) {
+  if (!term) return 0;
+  let n = 0;
+  let at = 0;
+  while (n < cap) {
+    const i = lower.indexOf(term, at);
+    if (i < 0) break;
+    n += 1;
+    at = i + term.length;
+  }
+  return n;
 }
 
 export function listConversations(args = {}, env = process.env) {
@@ -432,12 +541,16 @@ export function searchVault(args = {}, env = process.env) {
   const results = [];
   let scanned = 0;
   for (const entry of candidates) {
-    const conv = readJson(join(l.convDir, entry.file));
+    const conv = readBodyCached(join(l.convDir, entry.file));
     if (!conv) continue;
     scanned += 1;
-    const text = convText(conv);
-    const lower = text.toLowerCase();
-    if (!terms.every((t) => lower.includes(t))) continue;
+    // The lowercase blob is cached on the parsed object, so a second search over
+    // the same conversations costs string scans only, not JSON parses.
+    const lower = convLower(conv);
+    let ok = true;
+    for (const t of terms) if (lower.indexOf(t) < 0) { ok = false; break; }
+    if (!ok) continue;
+    const text = textCache.get(conv).text;
 
     const first = terms.reduce((best, t) => {
       const at = lower.indexOf(t);
@@ -453,7 +566,7 @@ export function searchVault(args = {}, env = process.env) {
       projectName: entry.projectName,
       source: entry.source,
       updatedAt: entry.updatedAt,
-      hits: terms.reduce((n, t) => n + (lower.split(t).length - 1), 0),
+      hits: terms.reduce((n, t) => n + countOccurrences(lower, t), 0),
       snippet,
     });
   }
@@ -466,8 +579,13 @@ export function searchVault(args = {}, env = process.env) {
 
 export function renderMarkdown(conv, opts = {}) {
   const max = Number(opts.maxChars) || Infinity;
+  // In a merged document each conversation is a section under the archive's
+  // title, so its own heading (and its turns) drop a level instead of competing
+  // with it.
+  const level = Math.min(4, Math.max(1, Number(opts.level) || 1));
+  const h = "#".repeat(level);
   const out = [];
-  out.push(`# ${conv.meta.title}`);
+  out.push(`${h} ${opts.titlePrefix || ""}${conv.meta.title}`);
   const meta = [
     conv.meta.projectName ? `项目：${conv.meta.projectName}` : null,
     conv.meta.createdAt ? `创建：${conv.meta.createdAt}` : null,
@@ -477,11 +595,11 @@ export function renderMarkdown(conv, opts = {}) {
   ].filter(Boolean);
   out.push(`\n${meta.join(" · ")}\n`);
 
-  let total = out.join("\n").length;
+  let total = out[0].length + out[1].length;
   let cut = false;
   for (const turn of conv.turns) {
     if (cut) break;
-    out.push(`\n---\n\n### 第 ${turn.index + 1} 轮${turn.time ? ` · ${turn.time}` : ""}`);
+    out.push(`\n---\n\n${"#".repeat(level + 2)} 第 ${turn.index + 1} 轮${turn.time ? ` · ${turn.time}` : ""}`);
     for (const it of turn.items) {
       const label = it.role === "user" ? "**用户**" : it.role === "assistant" ? "**助手**" : `**${it.role}**`;
       const badge = it.kind === "tool_call" ? " 🛠 工具调用" : "";
@@ -496,6 +614,36 @@ export function renderMarkdown(conv, opts = {}) {
   return out.join("\n");
 }
 
+// One file for many conversations: a title, what is inside, then each body as a
+// numbered section. This is what "合并导出" writes — a single document you can
+// hand to someone, instead of a folder of files they have to open one by one.
+export function renderVaultMarkdown(convs, opts = {}) {
+  const at = opts.exportedAt || new Date().toISOString();
+  const out = [];
+  out.push(`# 对话仓导出 · ${convs.length} 个会话`);
+  out.push(`\n导出时间：${at} · 来源：magpie-chat-vault（本地对话仓）\n`);
+
+  const rows = convs.map((conv, i) => {
+    const s = inspectConversation(conv);
+    const bits = [
+      conv.meta.projectName || null,
+      conv.meta.updatedAt ? String(conv.meta.updatedAt).slice(0, 16).replace("T", " ") : null,
+      `${s.turnCount} 轮`,
+      `${s.itemCount} 条`,
+      `${s.charCount} 字`,
+    ].filter(Boolean);
+    return `${i + 1}. **${conv.meta.title}** — ${bits.join(" · ")}`;
+  });
+  if (convs.length > 1) out.push(`\n## 目录\n\n${rows.join("\n")}\n`);
+
+  convs.forEach((conv, i) => {
+    const no = String(i + 1).padStart(2, "0");
+    out.push("\n\n---\n\n");
+    out.push(renderMarkdown(conv, { level: 2, titlePrefix: convs.length > 1 ? `${no}. ` : "", maxChars: opts.maxChars }));
+  });
+  return out.join("");
+}
+
 export function getConversation(id, opts = {}, env = process.env) {
   const conv = loadConversation(id, env);
   if (!conv) return { found: false, error: `没找到会话 ${id}。先用 list 看有哪些会话。` };
@@ -504,6 +652,56 @@ export function getConversation(id, opts = {}, env = process.env) {
     return { found: true, id: conv.meta.id, title: conv.meta.title, ...s, markdown: renderMarkdown(conv, opts) };
   }
   return { found: true, ...conv, stats: s };
+}
+
+// The drawer's window: items [end-limit, end) of a conversation, grouped back into
+// turns. This walks the turn list once and only materialises the slice — a
+// 11,000-item conversation is not flattened into an array just to read its tail.
+export function conversationWindow(id, opts = {}, env = process.env) {
+  const conv = loadConversation(id, env);
+  if (!conv) return { found: false, error: `没找到会话 ${id}。先用 list 看有哪些会话。` };
+  const turnsIn = conv.turns || [];
+  let total = 0;
+  const counts = new Array(turnsIn.length);
+  for (let i = 0; i < turnsIn.length; i += 1) {
+    const n = (turnsIn[i].items || []).length;
+    counts[i] = n;
+    total += n;
+  }
+  const limit = opts.limit;
+  // No `end` means "the tail"; anything past the last item is the same answer.
+  const asked = Number(opts.end);
+  const end = Math.min(Number.isFinite(asked) ? asked : total, total);
+  const start = Math.max(0, end - limit);
+
+  const turns = [];
+  let pos = 0;
+  for (let i = 0; i < turnsIn.length; i += 1) {
+    const t = turnsIn[i];
+    const n = counts[i];
+    const lo = pos;
+    const hi = pos + n;
+    pos = hi;
+    if (hi <= start || lo >= end) continue;
+    const from = Math.max(start, lo) - lo;
+    const to = Math.min(end, hi) - lo;
+    const items = [];
+    for (let k = from; k < to; k += 1) {
+      const it = t.items[k];
+      const text = String(it.text || "");
+      const tool = it.kind === "tool_call" || it.kind === "tool_result" || it.role === "tool";
+      const cap = tool ? opts.toolChars : opts.itemChars;
+      items.push({
+        role: it.role || "assistant",
+        kind: it.kind || "message",
+        time: it.time || null,
+        truncated: !!it.truncated,
+        text: text.length > cap ? `${text.slice(0, cap)}\n…（本条过长，已截断）` : text,
+      });
+    }
+    turns.push({ index: t.index, time: t.time || null, items });
+  }
+  return { found: true, meta: conv.meta, turns, window: { start, end, total }, hasEarlier: start > 0 };
 }
 
 function freeName(dir, stem, format) {
@@ -516,6 +714,7 @@ function freeName(dir, stem, format) {
 export function exportConversations(args = {}, env = process.env) {
   const l = layout(env);
   const format = (args.format || "markdown").toLowerCase();
+  const split = args.split === true;
   let ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
   const idx = readIndex(env);
 
@@ -527,39 +726,75 @@ export function exportConversations(args = {}, env = process.env) {
     : idx.conversations.map((c) => loadConversation(c.id, env)).filter(Boolean);
 
   ensureDir(l.exportDir);
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const stem = (args.name ? safeId(args.name) : "chat-vault") + "-" + stamp;
-  // Two exports inside the same second would otherwise overwrite each other, and
-  // the first one is exactly what the user was looking at.
-  const name = freeName(l.exportDir, stem, format);
+  const at = new Date().toISOString();
+  const stamp = at.replace(/[:.]/g, "-").slice(0, 19);
+  const base = args.name ? safeId(args.name) : "chat-vault";
 
+  const writeOne = (conv, n) => {
+    // Split files must be tellable apart in the folder, so carry the ordinal and
+    // the tail of the id: 01-doubao-490214, 02-doubao-94562.
+    const tail = String(conv.meta.id).split(":").pop().replace(/[^0-9A-Za-z_-]/g, "").slice(-8) || "conv";
+    const stem = `${base}-${stamp}-${String(n + 1).padStart(2, "0")}-${tail}`;
+    const name = freeName(l.exportDir, stem, format);
+    if (format === "json") {
+      const path = join(l.exportDir, `${name}.json`);
+      atomicWrite(path, JSON.stringify({
+        schema: EXPORT_SCHEMA, exportedAt: at,
+        conversations: [conv],
+      }, null, 2) + "\n");
+      return path;
+    }
+    if (format === "jsonl") {
+      const path = join(l.exportDir, `${name}.jsonl`);
+      atomicWrite(path, renderJsonl([conv], at));
+      return path;
+    }
+    const path = join(l.exportDir, `${name}.md`);
+    atomicWrite(path, renderMarkdown(conv) + "\n");
+    return path;
+  };
+
+  // One file per conversation: what "分别导出" means, and what a caller who asked
+  // for several ids used to expect for every format.
+  if (split && picked.length) {
+    const files = picked.map(writeOne);
+    return { format, path: files[0], files, conversations: picked.length, split: true };
+  }
+
+  const name = freeName(l.exportDir, `${base}-${stamp}`, format);
   if (format === "json") {
     const path = join(l.exportDir, `${name}.json`);
-    atomicWrite(path, JSON.stringify({ schema: EXPORT_SCHEMA, exportedAt: new Date().toISOString(), conversations: picked }, null, 2) + "\n");
-    return { format, path, conversations: picked.length };
+    atomicWrite(path, JSON.stringify({ schema: EXPORT_SCHEMA, exportedAt: at, conversations: picked }, null, 2) + "\n");
+    return { format, path, files: [path], conversations: picked.length };
   }
   if (format === "jsonl") {
     const path = join(l.exportDir, `${name}.jsonl`);
-    const lines = [JSON.stringify({ type: "manifest", schema: EXPORT_SCHEMA, exportedAt: new Date().toISOString(), source: "magpie-chat-vault", conversations: picked.length })];
-    for (const conv of picked) {
-      lines.push(JSON.stringify({ type: "conversation", ...conv.meta }));
-      for (const t of conv.turns) {
-        lines.push(JSON.stringify({ type: "turn", conversationId: conv.meta.id, index: t.index, status: t.status, time: t.time }));
-        for (const it of t.items) {
-          lines.push(JSON.stringify({
-            type: "item", conversationId: conv.meta.id, turnIndex: t.index,
-            role: it.role, kind: it.kind, time: it.time, text: it.text, truncated: it.truncated,
-          }));
-        }
-      }
-    }
-    atomicWrite(path, lines.join("\n") + "\n");
-    return { format, path, conversations: picked.length };
+    atomicWrite(path, renderJsonl(picked, at));
+    return { format, path, files: [path], conversations: picked.length };
   }
 
   const path = join(l.exportDir, `${name}.md`);
-  atomicWrite(path, picked.map((c) => renderMarkdown(c)).join("\n\n\n<div style=\"page-break-after:always\"></div>\n\n") + "\n");
-  return { format: "markdown", path, conversations: picked.length };
+  atomicWrite(path, renderVaultMarkdown(picked, { exportedAt: at }) + "\n");
+  return { format: "markdown", path, files: [path], conversations: picked.length };
+}
+
+function renderJsonl(picked, at) {
+  const lines = [JSON.stringify({
+    type: "manifest", schema: EXPORT_SCHEMA, exportedAt: at, source: "magpie-chat-vault", conversations: picked.length,
+  })];
+  for (const conv of picked) {
+    lines.push(JSON.stringify({ type: "conversation", ...conv.meta }));
+    for (const t of conv.turns) {
+      lines.push(JSON.stringify({ type: "turn", conversationId: conv.meta.id, index: t.index, status: t.status, time: t.time }));
+      for (const it of t.items) {
+        lines.push(JSON.stringify({
+          type: "item", conversationId: conv.meta.id, turnIndex: t.index,
+          role: it.role, kind: it.kind, time: it.time, text: it.text, truncated: it.truncated,
+        }));
+      }
+    }
+  }
+  return lines.join("\n") + "\n";
 }
 
 /* ---------------- stats / maintenance ---------------- */
