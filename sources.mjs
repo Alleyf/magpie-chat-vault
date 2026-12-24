@@ -213,8 +213,8 @@ function opencodeConversation(db, sessionId) {
   const dir = String(s.directory || "");
   return buildConversation({
     id: `opencode:${s.id}`,
-    title: s.title && !/^New session/.test(s.title) ? s.title : `${basename(dir) || "会话"} · ${String(iso(s.time_created) || "").slice(0, 10)}`,
-    projectName: dir ? basename(dir) : "opencode",
+    title: s.title && !/^New session/.test(s.title) ? s.title : `${folderName(dir) || "会话"} · ${String(iso(s.time_created) || "").slice(0, 10)}`,
+    projectName: folderName(dir) || "opencode",
     createdAt: iso(s.time_created),
     updatedAt: iso(s.time_updated),
     source: "magpie",
@@ -436,11 +436,22 @@ function isNoiseUser(text) {
   return NOISE_PREFIXES.some((p) => low.startsWith(p));
 }
 
+// Last folder of a path, whichever separator it uses. `basename` only knows the
+// host's separator, so a transcript recorded on Windows and read on Linux (or a
+// cwd that came through WSL) would otherwise come back as the whole string.
+function folderName(p) {
+  const parts = String(p || "")
+    .replace(/[\\/]+$/, "")
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
 // <slug> is the cwd with separators flattened (C--Users-Administrator-foo); its
 // tail is the project folder name, which is what a person would call it.
 function claudeProject(slug, cwd) {
   if (cwd) {
-    const b = basename(String(cwd).replace(/[\\/]+$/, ""));
+    const b = folderName(cwd);
     if (b) return b;
   }
   const parts = String(slug || "").split("--").filter(Boolean);
@@ -576,7 +587,7 @@ function codexConversation(file) {
   return buildConversation({
     id: `codex:${basename(file).replace(/\.jsonl\.zst$/, "")}`,
     title: (messages.find((m) => m.role === "user") || {}).text || basename(file),
-    projectName: cwd ? basename(String(cwd).replace(/[\\/]+$/, "")) : "Codex",
+    projectName: folderName(cwd) || "Codex",
     source: "codex",
     messages,
   });
@@ -614,8 +625,8 @@ export function scanSource(sourceId, { limit = 200 } = {}, env = process.env) {
         source: sourceId,
         candidates: rows.map((s) => ({
           key: `opencode:${s.id}`,
-          title: s.title && !/^New session/.test(s.title) ? s.title : `${basename(String(s.directory || "")) || "会话"} · ${String(iso(s.time_created) || "").slice(0, 10)}`,
-          projectName: basename(String(s.directory || "")) || "opencode",
+          title: s.title && !/^New session/.test(s.title) ? s.title : `${folderName(s.directory) || "会话"} · ${String(iso(s.time_created) || "").slice(0, 10)}`,
+          projectName: folderName(s.directory) || "opencode",
           updatedAt: iso(s.time_updated),
           sizeBytes: 0,
           approxItems: s.msgs,
