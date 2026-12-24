@@ -84,12 +84,15 @@ bind，且**bind 失败绝不永久放弃**：magpie 会在插件文件变动时
 ## 安装
 
 ```bash
-magpie plugin add github:<你的账号>/magpie-chat-vault     # 从 GitHub
-magpie plugin add E:\MagpiePlugin\magpie-chat-vault        # 本地目录（原地加载，别移动）
+magpie plugin add github:Alleyf/magpie-chat-vault   # 从 GitHub 装（分发用这个）
+magpie plugin add ./magpie-chat-vault               # 本地目录（改代码时用这个，原地加载，别移动）
 ```
 
 装好后在 magpie 的 **Library → MCP** 里把 `magpie-chat-vault_*` 勾给要用的 agent；
 页面在插件栏「对话仓」，首次打开会等宿主进程起来（magpie 会给约 7 秒）。
+
+⚠️ 同一个插件**别同时装两份**（GitHub 和本地目录各一份）：magpie 会当两个插件加载，
+工具名被改成 `..._2`，两个宿主还抢同一个 43871 端口。换装法先 `magpie plugin rm` 旧的。
 
 ## 工具
 
@@ -209,4 +212,5 @@ bun test/scan.mjs      # 四类来源的扫描与解析 + 页面服务的鉴权/
 1. `package.json` 的 `repository.url` / `homepage` 指向本仓库。
 2. 仓库加 topic `magpie-plugin`（magpie 发现页按它索引，约 10 分钟同步一次）。
 3. 改代码就 bump `version`，否则已装用户不会更新。
-4. 分享链接形如 `https://usemagpie.ai/p/github/<owner>/<repo>`。
+4. 分享链接形如 `https://usemagpie.ai/p/github/Alleyf/magpie-chat-vault`（需已加 topic，
+   发现页才索引得到）。
