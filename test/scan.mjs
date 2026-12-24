@@ -296,7 +296,10 @@ if (svc) {
   ok(exportJson.files[0] === exportJson.path, "files 与 path 指向同一个文件");
   // Only the page asks for the file manager; an agent export must stay silent.
   ok(exportJson.revealed === false, "没要求时不弹文件管理器");
-  ok(/reveal:\s*true/.test(appJs), "页面导出时请求打开所在文件夹");
+  // The page asks for the file manager unless the URL says ?preview=1 (headless runs).
+  ok(/reveal:\s*REVEAL/.test(appJs), "页面导出时请求打开所在文件夹");
+  ok(/const REVEAL = !new URLSearchParams\(location\.search\)\.has\("preview"\)/.test(appJs),
+    "只有 ?preview=1 时才不弹文件管理器");
 
   // An empty id list must not be read as "export everything".
   const emptyExport = await (await fetch(`${svc.url}api/action?t=${svc.token}`, {
