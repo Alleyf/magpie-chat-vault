@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>对话仓 · Chat Vault</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light dark; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      display: grid; place-items: center;
+      font: 13px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      background: #ffffff; color: #09090b;
+    }
+    @media (prefers-color-scheme: dark) { body { background: #0a0a0b; color: #fafafa; } }
+    .box { text-align: center; }
+    .box b { display: block; font-size: 14px; margin-bottom: 6px; }
+    .box span { color: #8a8a93; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <b>对话仓</b>
+    <span>正在打开…</span>
+  </div>
+  <!-- Two external scripts, no inline code: the frame's CSP allows none.
+       boot.js hands this frame to the plugin host's localhost service. -->
+  <script src="_magpie/bridge.js"></script>
+  <script src="boot.js"></script>
+</body>
+</html>

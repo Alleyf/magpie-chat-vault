@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>对话仓 · Chat Vault</title>
+  <meta name="color-scheme" content="light dark" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body data-token="__VAULT_TOKEN__">
+  <div class="app">
+    <header class="masthead">
+      <p class="kicker">Chat Vault</p>
+      <h1 class="title">对话仓</h1>
+      <p class="lede">把本机各处的 AI 会话收进一个可检索、可导出的地方。</p>
+    </header>
+    <main id="root" class="root" aria-live="polite"></main>
+    <footer class="footer" id="footer"></footer>
+  </div>
+  <div class="scrim" id="scrim" hidden></div>
+  <aside class="drawer" id="drawer" hidden aria-label="会话详情"></aside>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

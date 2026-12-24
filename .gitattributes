@@ -1,0 +1,6 @@
+# Source files are UTF-8 with LF; keep them that way in the repo so the page's
+# Chinese comments and strings do not turn into a CRLF diff on every Windows clone.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary

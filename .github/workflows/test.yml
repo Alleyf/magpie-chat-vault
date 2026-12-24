@@ -1,0 +1,27 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      # The suites build their own fixtures under a temp dir and point every source
+      # root there through the same env overrides the plugin honours, so they never
+      # read a real session store and need no network.
+      - name: service + scan tests
+        run: bun test/scan.mjs
+      - name: export round-trip
+        run: bun test/smoke.mjs
